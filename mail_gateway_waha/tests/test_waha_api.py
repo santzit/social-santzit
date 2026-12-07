@@ -42,4 +42,3 @@ class TestWahaAPI(TransactionCase):
         post_mock.return_value = response_mock
         with self.assertRaises(Exception):
             api.send_text("+123456789", "Hello")
-

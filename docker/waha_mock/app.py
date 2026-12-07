@@ -1,5 +1,6 @@
-from flask import Flask, jsonify, request
 import uuid
+
+from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
@@ -30,4 +31,3 @@ def session_status(session):
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=3000)
-

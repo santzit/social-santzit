@@ -5,7 +5,7 @@
 
 import logging
 
-from odoo import _, models
+from odoo import models
 
 _logger = logging.getLogger(__name__)
 
@@ -105,19 +105,51 @@ class MailGatewayWahaService(models.AbstractModel):
             _logger.debug(
                 "[mail_gateway_waha] sending message via gateway %s: record=%s body=%s",
                 gateway.id,
-                record.id,
+                getattr(record, "id", None),
                 bool(body),
             )
 
-            # TODO: implement WAHA HTTP request here using requests with gateway config
-            # Example (pseudocode):
-            # requests.post(gateway.api_url + '/send', json={...}, headers={...}, timeout=10)
-
-            # Mark sent on the notification record for now (best-effort)
-            if hasattr(record, "notification_status"):
-                record.sudo().write(
-                    {"notification_status": "sent", "failure_reason": False}
+            # Determine recipient token from the gateway channel if available.
+            recipient = None
+            if hasattr(record, "gateway_channel_id") and record.gateway_channel_id:
+                recipient = getattr(
+                    record.gateway_channel_id, "gateway_channel_token", None
                 )
+
+            if not recipient:
+                raise Exception("No gateway channel token found for notification")
+
+            # Build API client from gateway configuration
+            try:
+                from ..services.waha_api import WahaAPI
+            except Exception:
+                # Local import fallback
+                from mail_gateway_waha.services.waha_api import WahaAPI
+
+            api_url = getattr(gateway, "waha_api_url", None) or getattr(
+                gateway, "api_url", None
+            )
+            token = getattr(gateway, "waha_token", None) or getattr(
+                gateway, "token", None
+            )
+            timeout = int(getattr(gateway, "waha_timeout", 10) or 10)
+
+            client = WahaAPI(api_url, token=token, timeout=timeout)
+            message_id = None
+            if body:
+                message_id = client.send_text(recipient, body)
+
+            # Mark sent on the notification record and persist provider id
+            if hasattr(record, "notification_status"):
+                vals = {"notification_status": "sent", "failure_reason": False}
+                if message_id:
+                    vals["gateway_message_id"] = message_id
+                try:
+                    record.sudo().write(vals)
+                except Exception as write_exc:
+                    _logger.exception(
+                        "Unable to write notification state: %s", write_exc
+                    )
 
         except Exception as exc:  # pragma: no cover - defensive
             _logger.exception("[mail_gateway_waha] error sending message: %s", exc)
@@ -126,8 +158,6 @@ class MailGatewayWahaService(models.AbstractModel):
                     {"notification_status": "exception", "failure_reason": str(exc)}
                 )
             except Exception as log_exc:
-                # Log the failure to write the notification status; avoid
-                # swallowing exceptions silently.
                 _logger.exception(
                     "Failed to write exception status on notification record: %s",
                     log_exc,
@@ -139,8 +169,6 @@ class MailGatewayWahaService(models.AbstractModel):
                         MailDeliveryException,
                     )
 
-                    raise MailDeliveryException(
-                        _("Unable to send WAHA message")
-                    ) from exc
+                    raise MailDeliveryException("Unable to send WAHA message") from exc
                 except Exception:
                     raise
