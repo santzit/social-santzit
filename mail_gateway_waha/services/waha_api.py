@@ -88,3 +88,30 @@ class WahaAPI:
         resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
         resp.raise_for_status()
         return resp.json()
+
+    def upload_media(
+        self,
+        filename: str,
+        content: bytes,
+        mimetype: str | None = None,
+    ) -> str | None:
+        """Upload raw media and return a media id.
+
+        The provider is expected to return JSON containing an `id` field or
+        a `media` object with an `id` key. Tests should mock this request.
+        """
+        url = f"{self.api_url}/media"
+        files = {"file": (filename, content, mimetype or "application/octet-stream")}
+        _logger.debug("WahaAPI.upload_media %s %s", url, filename)
+        resp = requests.post(url, headers={}, files=files, timeout=self.timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("id"):
+            return data.get("id")
+        if (
+            isinstance(data, dict)
+            and data.get("media")
+            and isinstance(data.get("media"), dict)
+        ):
+            return data.get("media").get("id")
+        return None
