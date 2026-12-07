@@ -17,12 +17,50 @@ class MailGatewayWahaService(models.AbstractModel):
 
     def _set_webhook(self, gateway):
         """Mark webhook as pending. Real webhook configuration depends on WAHA API."""
-        gateway.integrated_webhook_state = "pending"
+        # Prefer module-specific field, fall back to generic integrated_webhook_state when present
+        try:
+            gateway.write({"waha_integrated_webhook_state": "pending"})
+        except Exception:
+            try:
+                gateway.write({"integrated_webhook_state": "pending"})
+            except Exception:
+                pass
 
     def _receive_get_update(self, bot_data, req, **kwargs):
-        """Optional GET verification endpoint. Override if WAHA requires challenge."""
-        # Default implementation does nothing special; subclasses or future
-        # changes can implement challenge/verification if needed.
+        """Optional GET verification endpoint. Many providers send a 'hub.challenge'
+        during webhook registration. If the gateway is configured with a webhook
+        secret, verify it and reply with the challenge string.
+        """
+        from odoo.http import request
+
+        gateway = (
+            self.env["mail.gateway"].sudo().browse(bot_data["id"])
+            if bot_data.get("id")
+            else None
+        )
+        secret = None
+        if gateway:
+            secret = getattr(gateway, "waha_security_key", None) or getattr(
+                gateway, "security_key", None
+            )
+        # Verify token if provided
+        if secret and kwargs.get("hub.verify_token") != secret:
+            return None
+        if kwargs.get("hub.challenge"):
+            try:
+                if gateway:
+                    try:
+                        gateway.write({"waha_integrated_webhook_state": "integrated"})
+                    except Exception:
+                        try:
+                            gateway.write({"integrated_webhook_state": "integrated"})
+                        except Exception:
+                            pass
+                response = request.make_response(kwargs.get("hub.challenge"))
+                response.status_code = 200
+                return response
+            except Exception:
+                return None
         return None
 
     def _receive_update(self, gateway, update):

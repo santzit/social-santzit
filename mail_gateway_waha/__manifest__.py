@@ -10,7 +10,11 @@
     "website": "https://github.com/santzit/social-santzit",
     "depends": ["mail_gateway", "phone_validation"],
     "external_dependencies": {"python": ["requests"]},
-    "data": [],
+    "data": [
+        "security/security.xml",
+        "security/ir.model.access.csv",
+        "views/mail_gateway_waha_views.xml",
+    ],
     "installable": True,
     "auto_install": False,
 }
