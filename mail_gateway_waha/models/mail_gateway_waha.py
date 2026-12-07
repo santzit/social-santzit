@@ -87,8 +87,13 @@ class MailGatewayWahaService(models.AbstractModel):
                 record.sudo().write(
                     {"notification_status": "exception", "failure_reason": str(exc)}
                 )
-            except Exception:
-                pass
+            except Exception as log_exc:
+                # Log the failure to write the notification status; avoid
+                # swallowing exceptions silently.
+                _logger.exception(
+                    "Failed to write exception status on notification record: %s",
+                    log_exc,
+                )
             if raise_exception:
                 # Reuse MailDeliveryException if available in runtime environment
                 try:
