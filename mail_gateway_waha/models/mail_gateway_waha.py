@@ -267,7 +267,12 @@ class MailGatewayWahaService(models.AbstractModel):
         notification.mail_message_id._notify_message_notification_update()
 
     def _get_author(self, gateway, update):
-        """Find or create the author (res.partner or mail.guest) for an incoming update."""
+        """Find or create an author (res.partner or mail.guest).
+
+        Incoming WAHA payloads provide a `messages` array with the sender token.
+        This helper matches existing gateway partner channels, partners, or creates
+        mail.guest records when no partner exists.
+        """
         author_id = None
         msgs = update.get("messages") or []
         if msgs:

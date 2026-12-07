@@ -1,9 +1,7 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <odoo>
-    <data noupdate="1">
-        <!-- Basic group for WAHA gateway users (optional) -->
-        <record id="group_mail_gateway_waha_user" model="res.groups">
-            <field name="name">WAHA Gateway User</field>
-        </record>
-    </data>
+    <!-- Basic group for WAHA gateway users (optional) -->
+    <record id="group_mail_gateway_waha_user" model="res.groups">
+        <field name="name">WAHA Gateway User</field>
+    </record>
 </odoo>
