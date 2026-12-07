@@ -11,8 +11,11 @@ class MailGateway(models.Model):
     waha_session_name = fields.Char(string="WAHA Session Name")
     waha_timeout = fields.Integer(string="WAHA Request Timeout (s)", default=10)
     waha_integrated_webhook_state = fields.Selection(
-        [("not_configured", "Not configured"), ("pending", "Pending"), ("integrated", "Integrated")],
+        [
+            ("not_configured", "Not configured"),
+            ("pending", "Pending"),
+            ("integrated", "Integrated"),
+        ],
         string="WAHA Webhook State",
         default="not_configured",
     )
-
