@@ -1,6 +1,6 @@
 import uuid
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify
 
 app = Flask(__name__)
 
@@ -12,14 +12,12 @@ def health():
 
 @app.route("/sendText", methods=["POST"])
 def send_text():
-    data = request.get_json(force=True)
     # Return a fake message id
     return jsonify({"messages": [{"id": f"mock-{uuid.uuid4()}"}]})
 
 
 @app.route("/sendMedia", methods=["POST"])
 def send_media():
-    data = request.get_json(force=True)
     return jsonify({"messages": [{"id": f"mock-{uuid.uuid4()}"}]})
 
 

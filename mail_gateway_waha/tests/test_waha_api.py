@@ -35,10 +35,12 @@ class TestWahaAPI(TransactionCase):
 
     @patch("mail_gateway_waha.services.waha_api.requests.post")
     def test_send_text_http_error(self, post_mock):
+        import requests as _requests
+
         api = self.WahaAPI(self.api_url, token=None, timeout=2)
         response_mock = MagicMock()
         response_mock.status_code = 500
-        response_mock.raise_for_status.side_effect = Exception("server error")
+        response_mock.raise_for_status.side_effect = _requests.HTTPError("server error")
         post_mock.return_value = response_mock
-        with self.assertRaises(Exception):
+        with self.assertRaises(_requests.HTTPError):
             api.send_text("+123456789", "Hello")

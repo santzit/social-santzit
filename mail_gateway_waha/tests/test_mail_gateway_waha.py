@@ -1,7 +1,5 @@
 from unittest.mock import MagicMock, patch
 
-from markupsafe import Markup
-
 from odoo.tests.common import TransactionCase
 
 
@@ -51,7 +49,9 @@ class TestMailGatewayWaha(TransactionCase):
         }
         # Call service directly
         self.service._receive_update(self.gateway, payload)
-        channel = self.env["discuss.channel"].search([("gateway_id", "=", self.gateway.id)])
+        channel = self.env["discuss.channel"].search(
+            [("gateway_id", "=", self.gateway.id)]
+        )
         self.assertTrue(channel)
         self.assertTrue(channel.message_ids)
 
@@ -72,7 +72,10 @@ class TestMailGatewayWaha(TransactionCase):
                                         "id": "mimg",
                                         "timestamp": "1600000001",
                                         "type": "image",
-                                        "image": {"url": "http://example.test/img.jpg", "caption": "CAPTION"},
+                                        "image": {
+                                            "url": "http://example.test/img.jpg",
+                                            "caption": "CAPTION",
+                                        },
                                     }
                                 ],
                             },
@@ -93,16 +96,19 @@ class TestMailGatewayWaha(TransactionCase):
             def content(self):
                 return b"binary"
 
-        with patch("mail_gateway_waha.models.mail_gateway_waha.requests.get") as get_mock:
+        with patch(
+            "mail_gateway_waha.models.mail_gateway_waha.requests.get"
+        ) as get_mock:
             get_mock.return_value = MagicMock()
             get_mock.return_value.raise_for_status = lambda: None
             get_mock.return_value.content = b"binary"
             get_mock.return_value.headers = {"Content-Type": "image/png"}
             self.service._receive_update(self.gateway, payload)
-            channel = self.env["discuss.channel"].search([("gateway_id", "=", self.gateway.id)])
+            channel = self.env["discuss.channel"].search(
+                [("gateway_id", "=", self.gateway.id)]
+            )
             self.assertTrue(channel)
             msgs = channel.message_ids
             self.assertTrue(msgs)
             # check caption present in body
             self.assertIn("CAPTION", msgs.body)
-
