@@ -1,4 +1,5 @@
 """WAHA gateway service (incoming webhook processing and helpers)."""
+import base64
 import hashlib
 import hmac
 import logging
@@ -905,47 +906,21 @@ class MailGatewayWahaService(models.AbstractModel):
                 raise ValueError(reason)
             return
 
-        if message.attachment_ids:
-            reason = "Attachments are not supported yet"
-            notification.write(
-                {
-                    "notification_status": "exception",
-                    "failure_type": "unknown",
-                    "failure_reason": reason,
-                    "gateway_failure_reason": reason,
-                }
-            )
-            if raise_exception:
-                raise NotImplementedError(reason)
-            return
-
-        body = html2plaintext(message.body or "")
-        if not body:
-            reason = "Message body is empty"
-            notification.write(
-                {
-                    "notification_status": "exception",
-                    "failure_type": "unknown",
-                    "failure_reason": reason,
-                    "gateway_failure_reason": reason,
-                }
-            )
-            if raise_exception:
-                raise ValueError(reason)
-            return
-
         try:
             api = self._get_api(gateway)
-            message_id = api.send_text(channel.gateway_channel_token, body)
-            notification.write(
-                {
-                    "gateway_message_id": message_id,
-                    "notification_status": "sent",
-                    "failure_type": False,
-                    "failure_reason": False,
-                    "gateway_failure_reason": False,
-                }
-            )
+            last_message_id = None
+            attachments = message.attachment_ids
+            if attachments:
+                last_message_id = self._send_media_attachments(
+                    api, channel, attachments
+                )
+            body = html2plaintext(message.body or "")
+            if body:
+                message_id = api.send_text(channel.gateway_channel_token, body)
+                if message_id:
+                    last_message_id = message_id
+            elif not attachments:
+                raise ValueError("Message body is empty")
         except Exception as exc:
             reason = str(exc)
             notification.write(
@@ -959,6 +934,58 @@ class MailGatewayWahaService(models.AbstractModel):
             _logger.exception("Failed to send WAHA message %s", notification.id)
             if raise_exception:
                 raise
-        finally:
-            if auto_commit:
-                self.env.cr.commit()
+            return
+        update_values = {
+            "notification_status": "sent",
+            "failure_type": False,
+            "failure_reason": False,
+            "gateway_failure_reason": False,
+        }
+        if last_message_id:
+            update_values["gateway_message_id"] = last_message_id
+        notification.write(update_values)
+        if auto_commit:
+            self.env.cr.commit()
+
+    def _send_media_attachments(self, api, channel, attachments):
+        last_message_id = None
+        for attachment in attachments:
+            media_type = self._attachment_media_type(attachment)
+            if not media_type:
+                raise ValueError("Unsupported attachment mimetype")
+            content = self._attachment_content(attachment)
+            if not content:
+                raise ValueError("Attachment has no content")
+            filename = attachment.datas_fname or attachment.name
+            media_id = api.upload_media(filename, content, mimetype=attachment.mimetype)
+            if not media_id:
+                raise ValueError("Failed to upload attachment")
+            message_id = api.send_media(
+                channel.gateway_channel_token,
+                media_id,
+                media_type,
+                filename=filename,
+            )
+            if message_id:
+                last_message_id = message_id
+        return last_message_id
+
+    def _attachment_media_type(self, attachment):
+        mimetype = (attachment.mimetype or "").lower()
+        if mimetype.startswith("image/"):
+            return "image"
+        if mimetype.startswith("audio/"):
+            return "audio"
+        if mimetype.startswith("video/"):
+            return "video"
+        return "document"
+
+    def _attachment_content(self, attachment):
+        raw = attachment.raw
+        if not raw and attachment.store_fname:
+            raw = attachment._file_read(attachment.store_fname)
+        if raw:
+            if isinstance(raw, str):
+                return base64.b64decode(raw)
+            return raw
+        return None

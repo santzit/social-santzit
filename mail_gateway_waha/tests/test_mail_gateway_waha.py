@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 from unittest.mock import MagicMock, patch
 
 from odoo.tests import new_test_user, tagged
@@ -117,13 +118,15 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         super().setUp()
         self.gateway = self.__class__.gateway
         self.service = self.env["mail.gateway.waha"]
-        self._api_mock = MagicMock()
-        self._api_mock.update_session.return_value = None
-        self._get_api_patcher = patch.object(
-            type(self.service), "_get_api", return_value=self._api_mock
-        )
-        self._get_api_patcher.start()
-        self.addCleanup(self._get_api_patcher.stop)
+        self._use_real_waha = bool(os.environ.get("WAHA_REAL", ""))
+        if not self._use_real_waha:
+            self._api_mock = MagicMock()
+            self._api_mock.update_session.return_value = None
+            self._get_api_patcher = patch.object(
+                type(self.service), "_get_api", return_value=self._api_mock
+            )
+            self._get_api_patcher.start()
+            self.addCleanup(self._get_api_patcher.stop)
         self.gateway.write(
             {
                 "member_ids": [(6, 0, [self.__class__.gateway_user.id])],
@@ -139,6 +142,18 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         self.env["mail.gateway.waha.message"].search(
             [("gateway_id", "=", self.gateway.id)]
         ).unlink()
+
+    def _create_outgoing_notification(self, channel, body="<p>Outbound</p>"):
+        message = channel.message_post(body=body, subtype_xmlid="mail.mt_comment")
+        notification = self.env["mail.notification"].create(
+            {
+                "mail_message_id": message.id,
+                "gateway_channel_id": channel.id,
+                "gateway_type": "waha",
+                "notification_type": "gateway",
+            }
+        )
+        return notification, message
 
     def _webhook_path(self):
         return f"/gateway/{self.gateway.gateway_type}/{self.gateway.webhook_key}/update"
@@ -281,6 +296,58 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         channel = self._receive_message(self.payload_document, patch_media=response)
         attachment = channel.message_ids[-1].attachment_ids[0]
         self.assertIn(".pdf", attachment.name)
+
+    def test_send_header_and_attachment_calls_media_before_text(self):
+        if self._use_real_waha:
+            self.skipTest("Integration mode uses a real WAHA server")
+        channel = self._receive_message(self.payload_text)
+        notification, message = self._create_outgoing_notification(channel)
+        self.env["ir.attachment"].create(
+            {
+                "name": "audio.oga",
+                "datas": base64.b64encode(b"AUDIO").decode(),
+                "res_model": "mail.message",
+                "res_id": message.id,
+                "datas_fname": "audio.oga",
+                "mimetype": "audio/oga",
+            }
+        )
+        self._api_mock.upload_media.return_value = "media-id"
+        self._api_mock.send_media.return_value = "media-msg-id"
+        self._api_mock.send_text.return_value = "text-msg-id"
+        self.service._send(self.gateway, notification)
+        self._api_mock.upload_media.assert_called_once()
+        self._api_mock.send_media.assert_called_once()
+        self._api_mock.send_text.assert_called_once()
+        notification.invalidate_recordset()
+        self.assertEqual(notification.notification_status, "sent")
+        self.assertEqual(notification.gateway_message_id, "text-msg-id")
+
+    def test_send_attachment_without_body_uses_media_id(self):
+        if self._use_real_waha:
+            self.skipTest("Integration mode uses a real WAHA server")
+        channel = self._receive_message(self.payload_text)
+        notification, message = self._create_outgoing_notification(channel, body="")
+        self.env["ir.attachment"].create(
+            {
+                "name": "doc.pdf",
+                "datas": base64.b64encode(b"PDF").decode(),
+                "res_model": "mail.message",
+                "res_id": message.id,
+                "datas_fname": "doc.pdf",
+                "mimetype": "application/pdf",
+            }
+        )
+        self._api_mock.upload_media.return_value = "media-id"
+        self._api_mock.send_media.return_value = "media-msg-id"
+        self._api_mock.send_text.return_value = None
+        self.service._send(self.gateway, notification)
+        self._api_mock.upload_media.assert_called_once()
+        self._api_mock.send_media.assert_called_once()
+        self._api_mock.send_text.assert_not_called()
+        notification.invalidate_recordset()
+        self.assertEqual(notification.notification_status, "sent")
+        self.assertEqual(notification.gateway_message_id, "media-msg-id")
 
     def test_verify_update_accepts_waha_hmac(self):
         data = json.dumps(self.payload_text).encode()
