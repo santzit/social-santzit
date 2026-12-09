@@ -811,7 +811,7 @@ class MailGatewayWahaService(models.AbstractModel):
             return
         gateway_key, provider_key = key
         self.env.cr.execute(
-            "SELECT pg_advisory_xact_lock(%s, %s)",
+            "SELECT pg_advisory_xact_lock(%s::bigint, %s::bigint)",
             (gateway_key, provider_key),
         )
 
