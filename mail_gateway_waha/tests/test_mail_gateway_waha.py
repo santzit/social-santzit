@@ -117,6 +117,13 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         super().setUp()
         self.gateway = self.__class__.gateway
         self.service = self.env["mail.gateway.waha"]
+        self._api_mock = MagicMock()
+        self._api_mock.update_session.return_value = None
+        self._get_api_patcher = patch.object(
+            type(self.service), "_get_api", return_value=self._api_mock
+        )
+        self._get_api_patcher.start()
+        self.addCleanup(self._get_api_patcher.stop)
         self.gateway.write(
             {
                 "member_ids": [(6, 0, [self.__class__.gateway_user.id])],
@@ -160,7 +167,7 @@ class TestMailGatewayWaha(MailGatewayTestCase):
             http_headers.update(headers)
         return self.url_open(
             self._webhook_path(),
-            post=json.dumps(payload),
+            data=json.dumps(payload),
             headers=http_headers,
         )
 
@@ -319,7 +326,7 @@ class TestMailGatewayWaha(MailGatewayTestCase):
 
     def test_set_webhook_configs_waha_session(self):
         api_mock = MagicMock()
-        with patch.object(self.service, "_get_api", return_value=api_mock):
+        with patch.object(type(self.service), "_get_api", return_value=api_mock):
             self.service._set_webhook(self.gateway)
         api_mock.update_session.assert_called_once()
         session_name, payload = api_mock.update_session.call_args[0]
@@ -330,7 +337,7 @@ class TestMailGatewayWaha(MailGatewayTestCase):
 
     def test_set_webhook_requires_session_name(self):
         self.gateway.write({"waha_session_name": False})
-        with patch.object(self.service, "_get_api") as get_api:
+        with patch.object(type(self.service), "_get_api") as get_api:
             self.service._set_webhook(self.gateway)
         self.assertFalse(get_api.called)
         self.assertEqual(self.gateway.waha_integrated_webhook_state, "not_configured")

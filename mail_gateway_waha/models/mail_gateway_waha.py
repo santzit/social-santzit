@@ -423,6 +423,11 @@ class MailGatewayWahaService(models.AbstractModel):
             reply_id = (payload.get("context") or {}).get("id")
         return self._provider_message_id(reply_id)
 
+    def _provider_message_id(self, message_id):
+        if not message_id:
+            return None
+        return str(message_id)
+
     def _reply_message_id(self, message):
         return self._provider_message_id(message.get("reply_id"))
 

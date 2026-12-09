@@ -13,7 +13,7 @@ class TestWahaAPI(TransactionCase):
         self.api_url = "http://waha:3000"
         self.token = "testtoken"
 
-    @patch("requests.post")
+    @patch("requests.Session.request")
     def test_send_text_success(self, post_mock):
         api = self.WahaAPI(self.api_url, token=self.token, timeout=2)
         response_mock = MagicMock()
@@ -23,7 +23,7 @@ class TestWahaAPI(TransactionCase):
         msgid = api.send_text("+123456789", "Hello")
         self.assertEqual(msgid, "msg_123")
 
-    @patch("requests.post")
+    @patch("requests.Session.request")
     def test_send_text_nonstandard_response(self, post_mock):
         api = self.WahaAPI(self.api_url, token=None, timeout=2)
         response_mock = MagicMock()
@@ -33,7 +33,7 @@ class TestWahaAPI(TransactionCase):
         msgid = api.send_text("+123456789", "Hello")
         self.assertEqual(msgid, "single_id")
 
-    @patch("requests.post")
+    @patch("requests.Session.request")
     def test_send_text_http_error(self, post_mock):
         import requests as _requests
 
