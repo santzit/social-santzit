@@ -522,6 +522,11 @@ class MailGatewayWahaService(models.AbstractModel):
                 message.get("provider_id"),
                 mail_message=new_message,
             )
+            self._ensure_incoming_gateway_notification(
+                chat,
+                new_message,
+                message.get("provider_id"),
+            )
 
     def _append_media_attachment(self, chat, media, attachments, media_id=None):
         media_url = media.get("url") or media.get("media_url")
@@ -795,6 +800,32 @@ class MailGatewayWahaService(models.AbstractModel):
                 "WAHA message %s already stored or could not be recorded",
                 provider_id,
             )
+
+    def _ensure_incoming_gateway_notification(self, chat, mail_message, provider_id):
+        if not provider_id or not mail_message or not chat:
+            return False
+        notification = (
+            self.env["mail.notification"]
+            .sudo()
+            .search(
+                [
+                    ("gateway_message_id", "=", provider_id),
+                    ("gateway_channel_id", "=", chat.id),
+                ],
+                limit=1,
+            )
+        )
+        if notification:
+            return notification
+        values = {
+            "mail_message_id": mail_message.id,
+            "gateway_message_id": provider_id,
+            "gateway_channel_id": chat.id,
+            "gateway_type": chat.gateway_id.gateway_type,
+            "notification_type": "gateway",
+            "notification_status": "sent",
+        }
+        return self.env["mail.notification"].sudo().create(values)
 
     def _is_duplicate_message(self, gateway, provider_id):
         if not provider_id:
