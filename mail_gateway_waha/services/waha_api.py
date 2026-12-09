@@ -1,8 +1,8 @@
 """Simple WAHA API client used by mail_gateway_waha.
 
-This client is intentionally minimal: it wraps basic HTTP calls to a WAHA
-provider and normalizes responses for the gateway service. Keep it small and
-easy to mock in tests.
+This client is intentionally minimal: it wraps only the endpoints that the
+gateway needs (sessions, webhook configuration, and outbound sends). Keeping it
+small makes it easy to mock during tests.
 """
 
 import json
@@ -18,32 +18,44 @@ class WahaAPI:
         self.api_url = api_url.rstrip("/") if api_url else api_url
         self.token = token
         self.timeout = timeout
+        self._session = requests.Session()
 
     def _headers(self):
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+            headers["X-Api-Key"] = self.token
         return headers
 
-    def send_text(self, to: str, body: str):
-        """Send a text message to `to`. Returns message id on success.
-
-        The method expects the provider to return a JSON object with
-        `messages: [{id: ...}]` similar to Meta / other gateways. Tests and
-        calling code should be prepared for different shapes.
-        """
-        url = f"{self.api_url}/sendText"
-        payload = {"to": to, "text": {"body": body}}
-        _logger.debug("WahaAPI.send_text %s %s", url, payload)
-        resp = requests.post(
-            url, headers=self._headers(), json=payload, timeout=self.timeout
-        )
-        resp.raise_for_status()
+    def _request(self, method, path, *, json_payload=None, params=None, headers=None):
+        if not self.api_url:
+            raise ValueError("WAHA API URL is not configured.")
+        url = f"{self.api_url.rstrip('/')}/{path.lstrip('/')}"
+        request_headers = self._headers()
+        if headers:
+            request_headers.update(headers)
         try:
-            data = resp.json()
-        except json.JSONDecodeError:
-            raise
-        # Normalized shape: messages -> first id
+            response = self._session.request(
+                method,
+                url,
+                json=json_payload,
+                params=params,
+                headers=request_headers,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise ValueError(f"WAHA API request failed: {exc}") from exc
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except json.JSONDecodeError as exc:
+            raise ValueError("Unexpected WAHA API response") from exc
+
+    def send_text(self, to: str, body: str):
+        payload = {"to": to, "text": {"body": body}}
+        _logger.debug("WahaAPI.send_text %s %s", self.api_url, payload)
+        data = self._request("POST", "/sendText", json_payload=payload)
         if (
             isinstance(data, dict)
             and data.get("messages")
@@ -51,10 +63,15 @@ class WahaAPI:
         ):
             msg = data["messages"][0]
             return msg.get("id")
-        # Fallback: if provider returns direct id
         if isinstance(data, dict) and data.get("id"):
             return data.get("id")
         return None
+
+    @staticmethod
+    def normalize_message_id(message_id):
+        if not message_id:
+            return False
+        return str(message_id)
 
     def send_media(
         self,
@@ -63,16 +80,11 @@ class WahaAPI:
         media_type: str = "image",
         filename: str | None = None,
     ):
-        url = f"{self.api_url}/sendMedia"
         payload = {"to": to, "type": media_type, "media_id": media_id}
         if filename:
             payload["filename"] = filename
-        _logger.debug("WahaAPI.send_media %s %s", url, payload)
-        resp = requests.post(
-            url, headers=self._headers(), json=payload, timeout=self.timeout
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        _logger.debug("WahaAPI.send_media %s %s", self.api_url, payload)
+        data = self._request("POST", "/sendMedia", json_payload=payload)
         if (
             isinstance(data, dict)
             and data.get("messages")
@@ -84,10 +96,7 @@ class WahaAPI:
         return None
 
     def session_status(self, session_name: str):
-        url = f"{self.api_url}/sessions/{session_name}"
-        resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.json()
+        return self._request("GET", f"/sessions/{session_name}")
 
     def upload_media(
         self,
@@ -95,15 +104,10 @@ class WahaAPI:
         content: bytes,
         mimetype: str | None = None,
     ) -> str | None:
-        """Upload raw media and return a media id.
-
-        The provider is expected to return JSON containing an `id` field or
-        a `media` object with an `id` key. Tests should mock this request.
-        """
         url = f"{self.api_url}/media"
         files = {"file": (filename, content, mimetype or "application/octet-stream")}
         _logger.debug("WahaAPI.upload_media %s %s", url, filename)
-        resp = requests.post(url, headers={}, files=files, timeout=self.timeout)
+        resp = self._session.post(url, headers={}, files=files, timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict) and data.get("id"):
@@ -115,3 +119,20 @@ class WahaAPI:
         ):
             return data.get("media").get("id")
         return None
+
+    def list_sessions(self):
+        return self._request("GET", "/api/sessions", params={"all": "true"})
+
+    def get_session(self, name):
+        return self._request("GET", f"/api/sessions/{name}")
+
+    def update_session(self, name, config):
+        payload = {"name": name, "config": config}
+        return self._request("PUT", f"/api/sessions/{name}", json_payload=payload)
+
+    def create_session(self, name, config=None, start=True):
+        payload = {"name": name, "start": start, "config": config or {}}
+        return self._request("POST", "/api/sessions", json_payload=payload)
+
+    def start_session(self, name):
+        return self._request("POST", f"/api/sessions/{name}/start")

@@ -6,15 +6,22 @@
         <field name="model">mail.gateway</field>
         <field name="inherit_id" ref="mail_gateway.view_mail_gateway_form" />
         <field name="arch" type="xml">
-            <xpath expr="//group" position="inside">
-                <group string="WAHA Configuration">
-                    <field name="waha_api_url" />
-                    <field name="waha_token" password="True" />
-                    <field name="waha_from_phone" />
-                    <field name="waha_security_key" password="True" />
-                    <field name="waha_session_name" />
-                    <field name="waha_timeout" />
-                </group>
+            <xpath expr="//notebook" position="inside">
+                <page string="WAHA" attrs="{'invisible':[('gateway_type','!=','waha')]}">
+                    <group>
+                        <label
+                            string="Configure the WAHA API credentials and webhook details here; QR/session pairing remains on the WAHA side."
+                            class="o_form_label_big"
+                        />
+                        <field name="waha_api_url" />
+                        <field name="waha_token" password="True" />
+                        <field name="waha_from_phone" />
+                        <field name="waha_session_name" />
+                        <field name="waha_security_key" password="True" />
+                        <field name="waha_integrated_webhook_state" readonly="1" />
+                        <field name="waha_timeout" />
+                    </group>
+                </page>
             </xpath>
         </field>
     </record>

@@ -19,3 +19,6 @@ class MailGateway(models.Model):
         string="WAHA Webhook State",
         default="not_configured",
     )
+    gateway_type = fields.Selection(
+        selection_add=[("waha", "WAHA")], ondelete={"waha": "cascade"}
+    )

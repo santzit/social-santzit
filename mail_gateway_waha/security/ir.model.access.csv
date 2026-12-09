@@ -1,2 +1,3 @@
 id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
 access_mail_gateway_waha,access_mail_gateway_waha,model_mail_gateway_waha,,1,1,1,1
+access_mail_gateway_waha_message,access_mail_gateway_waha_message,model_mail_gateway_waha_message,,1,1,1,1

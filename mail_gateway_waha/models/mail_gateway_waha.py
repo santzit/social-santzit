@@ -1,5 +1,4 @@
-# WAHA gateway service (incoming webhook processing and helpers)
-# Inspired by OCA/social mail_gateway_whatsapp implementation
+"""WAHA gateway service (incoming webhook processing and helpers)."""
 import hashlib
 import hmac
 import logging
@@ -13,8 +12,11 @@ from markupsafe import Markup
 from odoo import models
 from odoo.http import request
 from odoo.tools import plaintext2html
+from odoo.tools.mail import html2plaintext
 
 _logger = logging.getLogger(__name__)
+
+from ..services.waha_api import WahaAPI
 
 # Text formatting markers and helpers (inspired by OCA whatsapp)
 WHATSAPP_MARKERS = {"*": "strong", "_": "em", "~": "s", "```": "code"}
@@ -29,6 +31,37 @@ HTML_TAGS = {
 }
 MARKED_TEXT = r"(?<!\w){0}(\S(?:.*?\S)?){0}(?!\w)"
 HTML_TAG = re.compile(r"(<a\b[^>]*>.*?</a>|<[^>]+>)", re.DOTALL)
+WAHA_WEBHOOK_EVENTS = [
+    "session.status",
+    "message.any",
+    "message.ack",
+    "message.waiting",
+    "message.reaction",
+    "message.edited",
+    "message.revoked",
+]
+WAHA_WEBHOOK_RETRIES = {"policy": "exponential", "delaySeconds": 2, "attempts": 8}
+WAHA_NOTIFICATION_STATUS_PRIORITY = {
+    "ready": 0,
+    "process": 1,
+    "pending": 1,
+    "sent": 2,
+    "exception": 3,
+    "bounce": 3,
+    "canceled": 3,
+}
+WAHA_ACK_STATUS_MAPPING = {
+    "server": "pending",
+    "waiting": "pending",
+    "sent": "sent",
+    "delivered": "sent",
+    "device": "sent",
+    "read": "sent",
+    "played": "sent",
+    "failed": "exception",
+    "error": "exception",
+}
+WAHA_REVOKED_BODY = Markup("<p><em>WAHA message was revoked by the sender.</em></p>")
 
 
 class MailGatewayWahaService(models.AbstractModel):
@@ -37,17 +70,38 @@ class MailGatewayWahaService(models.AbstractModel):
     _description = "WAHA Gateway services"
 
     def _set_webhook(self, gateway):
-        """Mark webhook as pending. Real webhook configuration depends on WAHA API."""
-        # Prefer module-specific field, fall back to generic integrated_webhook_state
+        gateway = gateway.sudo()
+        gateway.write(
+            {
+                "waha_integrated_webhook_state": "pending",
+                "integrated_webhook_state": "pending",
+            }
+        )
         try:
-            gateway.write({"waha_integrated_webhook_state": "pending"})
-        except Exception:
-            try:
-                gateway.write({"integrated_webhook_state": "pending"})
-            except Exception:
-                _logger.exception(
-                    "Failed to set webhook state on gateway %s", gateway.id
-                )
+            self._configure_waha_webhook(gateway)
+        except Exception as exc:
+            _logger.warning(
+                "Failed to configure WAHA webhook for gateway %s: %s",
+                gateway.id,
+                exc,
+            )
+            gateway.write({"waha_integrated_webhook_state": "not_configured"})
+            return
+        gateway.write(
+            {
+                "integrated_webhook_state": "integrated",
+                "waha_integrated_webhook_state": "integrated",
+            }
+        )
+
+    def _remove_webhook(self, gateway):
+        gateway = gateway.sudo()
+        gateway.write(
+            {
+                "integrated_webhook_state": False,
+                "waha_integrated_webhook_state": "not_configured",
+            }
+        )
 
     def _receive_get_update(self, bot_data, req, **kwargs):
         """Optional GET verification endpoint. Many providers send a hub.challenge
@@ -71,7 +125,12 @@ class MailGatewayWahaService(models.AbstractModel):
             try:
                 if gateway:
                     try:
-                        gateway.write({"waha_integrated_webhook_state": "integrated"})
+                        gateway.write(
+                            {
+                                "waha_integrated_webhook_state": "integrated",
+                                "integrated_webhook_state": "integrated",
+                            }
+                        )
                     except Exception:
                         try:
                             gateway.write({"integrated_webhook_state": "integrated"})
@@ -86,21 +145,60 @@ class MailGatewayWahaService(models.AbstractModel):
                 return None
         return None
 
-    def _verify_update(self, bot_data, kwargs):
-        """Verify webhook signature if a secret is configured on the gateway.
+    def _configure_waha_webhook(self, gateway):
+        session_name = (gateway.waha_session_name or "").strip()
+        if not session_name:
+            raise ValueError("WAHA session name is not configured.")
+        webhook_payload = {
+            "webhooks": [self._build_waha_webhook(gateway)]
+        }
+        self._get_api(gateway).update_session(session_name, webhook_payload)
 
-        This expects the provider to use x-hub-signature-256 with HMAC-SHA256
-        like Meta's webhook. If no signature is present, return False.
-        """
-        signature = request.httprequest.headers.get("x-hub-signature-256")
-        if not signature:
+    def _build_waha_webhook(self, gateway):
+        webhook = {
+            "url": gateway._get_webhook_url(),
+            "events": WAHA_WEBHOOK_EVENTS,
+            "customHeaders": self._waha_webhook_headers(gateway),
+            "retries": WAHA_WEBHOOK_RETRIES,
+        }
+        if gateway.waha_security_key:
+            webhook["hmac"] = {"key": gateway.waha_security_key}
+        return webhook
+
+    def _waha_webhook_headers(self, gateway):
+        headers = []
+        dbname = getattr(gateway.env.cr, "dbname", None)
+        if dbname:
+            headers.append({"name": "X-Odoo-Database", "value": dbname})
+        return headers
+
+    def _verify_update(self, bot_data, kwargs):
+        """Verify webhook signature if a secret is configured on the gateway."""
+        secret = bot_data.get("webhook_secret")
+        if not secret:
             return False
-        hex_dig = hmac.new(
-            bot_data["webhook_secret"].encode(),
-            request.httprequest.data,
-            hashlib.sha256,
-        ).hexdigest()
-        return f"sha256={hex_dig}" == signature
+        request_data = request.httprequest.data or b""
+        signature = request.httprequest.headers.get("x-hub-signature-256")
+        if signature:
+            expected = hmac.new(
+                secret.encode(), request_data, hashlib.sha256
+            ).hexdigest()
+            return f"sha256={expected}" == signature
+        waha_hmac = (
+            request.httprequest.headers.get("X-Webhook-Hmac")
+            or request.httprequest.headers.get("x-webhook-hmac")
+        )
+        if waha_hmac:
+            algorithm = (
+                request.httprequest.headers.get("X-Webhook-Hmac-Algorithm")
+                or request.httprequest.headers.get("x-webhook-hmac-algorithm")
+                or "sha512"
+            )
+            algo = getattr(hashlib, algorithm.replace("-", "").lower(), hashlib.sha512)
+            expected = hmac.new(secret.encode(), request_data, algo).hexdigest()
+            return expected == waha_hmac
+        # Allow unsigned WAHA deliveries (common when HMAC is disabled)
+        return True
 
     def _get_channel_vals(self, gateway, token, update):
         """Extend default channel values with sender profile name if present."""
@@ -111,6 +209,8 @@ class MailGatewayWahaService(models.AbstractModel):
                 if profile.get("name"):
                     result["name"] = profile.get("name")
                 break
+        if not result.get("name"):
+            result["name"] = f"WAHA {token}"
         return result
 
     def _whatsapp_to_html(self, body):
@@ -127,85 +227,217 @@ class MailGatewayWahaService(models.AbstractModel):
         return Markup("".join(parts))
 
     def _receive_update(self, gateway, update):
-        """Process incoming WAHA webhook payloads and post messages.
-
-        This follows the pattern used by OCA's whatsapp gateway to iterate
-        entries and changes and handle messages and statuses.
-        """
+        """Process incoming WAHA webhook payloads and post messages."""
         if not update:
             return
-        for entry in update.get("entry", []):
+        for entry in self._entries_from_update(update):
             for change in entry.get("changes", []):
                 if change.get("field") != "messages":
                     continue
                 value = change.get("value", {})
-                for message in value.get("messages", []):
-                    # Find or create the gateway channel for this sender
+                contacts = value.get("contacts", [])
+                for payload in value.get("messages", []):
+                    message = self._normalize_waha_message(gateway, payload)
+                    conversation_token = message.get("conversation_token")
+                    if not conversation_token:
+                        conversation_token = payload.get("from")
                     try:
                         chat = self._get_channel(
-                            gateway, message.get("from"), value, force_create=True
+                            gateway,
+                            conversation_token,
+                            value,
+                            force_create=True,
                         )
                     except Exception:
                         _logger.exception("Error finding/creating channel")
                         continue
                     if not chat:
                         continue
+                    provider_id = message.get("provider_id")
+                    if self._is_duplicate_message(chat, provider_id):
+                        _logger.debug(
+                            "Duplicate WAHA message %s ignored", provider_id
+                        )
+                        continue
                     try:
-                        self._process_update(chat, message, value)
+                        self._process_update(chat, message, contacts)
                     except Exception:
                         _logger.exception("Error processing incoming message")
                 for status_info in value.get("statuses", []):
-                    chat_id = gateway._get_channel_id(status_info.get("recipient_id"))
-                    if status_info.get("status") != "failed" or not chat_id:
+                    chat_id = gateway._get_channel_id(
+                        status_info.get("recipient_id")
+                    )
+                    if not chat_id:
                         continue
                     self._process_update_status(chat_id, status_info)
+                for revoked in value.get("revoked", []):
+                    self._process_revoked_message(gateway, revoked)
 
-    def _process_update(self, chat, message, value):
-        """Process a single message payload and post it into the channel."""
-        chat.ensure_one()
-        body = ""
+    def _entries_from_update(self, update):
+        if not update:
+            return []
+        entry_payload = update.get("entry")
+        if isinstance(entry_payload, list):
+            return entry_payload
+        normalized = self._normalize_waha_event(update)
+        return [normalized] if normalized and normalized.get("changes") else []
+
+    def _normalize_waha_event(self, update):
+        event = (update.get("event") or "").lower()
+        payload = update.get("payload") or {}
+        if not payload:
+            return {}
+        if event.startswith("message") and not event.startswith("message.status"):
+            return {
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "contacts": self._waha_contacts(payload),
+                            "messages": [self._normalize_waha_message(payload)],
+                        },
+                    }
+                ]
+            }
+        if event.startswith("message.ack") or event == "message.waiting":
+            return {
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {"statuses": [self._normalize_waha_status(payload)]},
+                    }
+                ]
+            }
+        return {}
+
+    def _waha_contacts(self, payload):
+        contacts = []
+        wa_id = payload.get("from")
+        if not wa_id:
+            return contacts
+        contact = {"wa_id": wa_id}
+        name = (
+            payload.get("profile", {}).get("name")
+            or payload.get("name")
+            or payload.get("contactName")
+            or payload.get("sender_name")
+        )
+        if name:
+            contact["profile"] = {"name": name}
+        contacts.append(contact)
+        return contacts
+
+    def _normalize_waha_message(self, gateway, payload):
+        message = {
+            "provider_id": self._provider_message_id(payload.get("id")),
+            "conversation_token": self._conversation_identity(gateway, payload),
+            "author_token": self._participant_identity(payload),
+            "timestamp": payload.get("timestamp") or payload.get("sentTimestamp"),
+            "body": self._normalize_text_body(payload),
+            "attachments": self._collect_media_payloads(payload),
+            "location": payload.get("location"),
+            "reply_id": self._extract_reply_id(payload),
+        }
+        return message
+
+    def _normalize_waha_status(self, payload):
+        ack_name = (payload.get("ackName") or payload.get("status") or "").lower()
+        normalized = WAHA_ACK_STATUS_MAPPING.get(ack_name, "sent")
+        return {
+            "recipient_id": payload.get("from"),
+            "status": normalized,
+            "ack": ack_name,
+            "id": payload.get("id"),
+            "errors": payload.get("errors", []),
+        }
+
+    def _normalize_text_body(self, payload):
+        text = payload.get("text") or {}
+        body = None
+        if isinstance(text, dict):
+            body = text.get("body")
+        if body:
+            return body
+        return payload.get("body") or ""
+
+    def _collect_media_payloads(self, payload):
         attachments = []
-        if message.get("text"):
-            body = message.get("text", {}).get("body", "")
+        for key in ["image", "audio", "video", "document", "sticker", "media"]:
+            media = payload.get(key)
+            if not media:
+                continue
+            attachments.append(
+                {
+                    "type": key,
+                    "media_id": media.get("id") or payload.get("id"),
+                    "url": media.get("url") or media.get("media_url"),
+                    "mime_type": media.get("mime_type")
+                    or media.get("mimetype")
+                    or media.get("mimeType"),
+                    "filename": media.get("filename"),
+                    "caption": media.get("caption") or payload.get("caption"),
+                }
+            )
+        return attachments
 
-        # Handle common media types: image, audio, video, document, sticker
-        for key in ["image", "audio", "video", "document", "sticker"]:
-            if message.get(key):
-                media = message.get(key)
-                media_id = media.get("id")
-                media_url = media.get("url")
-                mime_type = None
-                content = None
-                if media_url:
-                    try:
-                        headers = {}
-                        token = getattr(chat.gateway_id, "waha_token", None) or getattr(
-                            chat.gateway_id, "token", None
-                        )
-                        if token:
-                            headers["Authorization"] = f"Bearer {token}"
-                        resp = requests.get(media_url, headers=headers, timeout=10)
-                        resp.raise_for_status()
-                        content = resp.content
-                        mime_type = resp.headers.get("Content-Type")
-                    except Exception:
-                        _logger.exception("Failed to fetch media url")
-                # Append caption if present
-                body += media.get("caption", "") or ""
-                if content:
-                    ext = mimetypes.guess_extension(mime_type or "") or ""
-                    name = f"{media_id or 'media'}{ext}"
-                    attachments.append((name, content, {}))
+    def _extract_reply_id(self, payload):
+        reply_payload = payload.get("replyTo") or payload.get("quotedMessage")
+        if isinstance(reply_payload, dict):
+            reply_id = reply_payload.get("id") or reply_payload.get("messageId")
+        else:
+            reply_id = (payload.get("context") or {}).get("id")
+        return self._provider_message_id(reply_id)
+
+    def _reply_message_id(self, message):
+        return self._provider_message_id(message.get("reply_id"))
+
+    def _conversation_identity(self, gateway, message):
+        chat_id = message.get("chatId")
+        if chat_id:
+            return chat_id
+        if message.get("fromMe") and message.get("to"):
+            return message.get("to")
+        return message.get("from") or message.get("to")
+
+    def _participant_identity(self, message):
+        conversation = str(message.get("from") or "")
+        if conversation.endswith("@g.us"):
+            return message.get("participant") or message.get("author")
+        return message.get("from") or message.get("author")
+
+    def _process_update(self, chat, message, contacts):
+        """Process a single normalized message payload."""
+        chat.ensure_one()
+        body = message.get("body") or ""
+        attachments = []
+        missing_media = False
+        for media_payload in message.get("attachments", []):
+            if media_payload.get("caption"):
+                body += media_payload.get("caption")
+            appended = self._append_media_attachment(
+                chat,
+                media_payload,
+                attachments,
+                media_id=media_payload.get("media_id"),
+            )
+            if not appended:
+                missing_media = True
+
+        if not body and (message.get("attachments") or missing_media):
+            body = "[WAHA media received]"
 
         body = self._whatsapp_to_html(body) if body else Markup()
-
         if message.get("location"):
             body += Markup(
                 '<a target="_blank" href="https://www.google.com/maps/search/?api=1&query=%s,%s">Location</a>'
             ) % (message["location"]["latitude"], message["location"]["longitude"])
 
         if len(body) > 0 or attachments:
-            author = self._get_author(chat.gateway_id, value)
+            author = self._get_author(
+                chat.gateway_id,
+                message.get("author_token"),
+                contacts,
+            )
             if getattr(author, "_name", "") == "mail.guest":
                 chat = chat.with_user(self.env.ref("base.public_user").id).with_context(
                     guest=author
@@ -225,7 +457,7 @@ class MailGatewayWahaService(models.AbstractModel):
                 self._post_process_message(new_message, chat)
             except Exception:
                 _logger.exception("_post_process_message failed")
-            related_message_id = message.get("context", {}).get("id", False)
+            related_message_id = self._reply_message_id(message)
             if related_message_id:
                 related_message = (
                     self.env["mail.notification"]
@@ -239,6 +471,49 @@ class MailGatewayWahaService(models.AbstractModel):
                 )
                 if related_message:
                     new_message.parent_id = related_message.id
+            self._register_processed_message(
+                chat.gateway_id,
+                chat,
+                message.get("provider_id"),
+                mail_message=new_message,
+            )
+
+    def _append_media_attachment(self, chat, media, attachments, media_id=None):
+        media_url = media.get("url") or media.get("media_url")
+        if not media_url:
+            return False
+        headers = {}
+        token = getattr(chat.gateway_id, "waha_token", None) or getattr(
+            chat.gateway_id, "token", None
+        )
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            resp = requests.get(media_url, headers=headers, timeout=10)
+            resp.raise_for_status()
+            content = resp.content
+            mime_type = (
+                media.get("mime_type")
+                or media.get("mimetype")
+                or media.get("mimeType")
+                or resp.headers.get("Content-Type")
+            )
+        except Exception:
+            _logger.exception("Failed to fetch media url")
+            return False
+        if not content:
+            return False
+        ext = mimetypes.guess_extension(mime_type or "") or ""
+        filename = media.get("filename")
+        if filename:
+            name = filename
+        else:
+            name = f"{media_id or 'media'}{ext}"
+        attachment_info = {}
+        if mime_type and mime_type.startswith("audio/"):
+            attachment_info["voice"] = True
+        attachments.append((name, content, attachment_info))
+        return True
 
     def _process_update_status(self, chat_id, status_info):
         notification = (
@@ -253,73 +528,152 @@ class MailGatewayWahaService(models.AbstractModel):
         )
         if not notification:
             return
-        errors = [
-            f"[{error.get('code')}] {error.get('error_data', {}).get('details', '')}"
-            for error in status_info.get("errors", [])
-        ]
-        notification.write(
+        normalized_status = status_info.get("status") or "sent"
+        ack_name = status_info.get("ack") or normalized_status
+        existing_priority = self._notification_status_priority(
+            notification.notification_status
+        )
+        new_priority = self._notification_status_priority(normalized_status)
+        if new_priority < existing_priority:
+            return
+        update_values = {
+            "waha_ack_status": ack_name,
+        }
+        if normalized_status == "exception":
+            errors = [
+                f"[{error.get('code')}] {error.get('error_data', {}).get('details', '')}"
+                for error in status_info.get("errors", [])
+            ]
+            failure_text = "\n".join(filter(None, errors)) or "WAHA reported failure"
+            update_values.update(
+                {
+                    "failure_type": "unknown",
+                    "notification_status": "exception",
+                    "failure_reason": failure_text,
+                    "gateway_failure_reason": failure_text,
+                }
+            )
+            notification.write(update_values)
+            if notification.mail_message_id:
+                notification.mail_message_id._notify_message_notification_update()
+            return
+        update_values.update(
             {
-                "failure_type": "unknown",
-                "notification_status": "exception",
-                "failure_reason": "\n".join(errors),
+                "notification_status": normalized_status,
+                "failure_type": False,
+                "failure_reason": False,
+                "gateway_failure_reason": False,
             }
         )
-        notification.mail_message_id._notify_message_notification_update()
+        notification.write(update_values)
 
-    def _get_author(self, gateway, update):
-        """Find or create an author (res.partner or mail.guest).
+    def _notification_status_priority(self, status):
+        return WAHA_NOTIFICATION_STATUS_PRIORITY.get(status, 0)
 
-        Incoming WAHA payloads provide a `messages` array with the sender token.
-        This helper matches existing gateway partner channels, partners, or creates
-        mail.guest records when no partner exists.
-        """
-        author_id = None
-        msgs = update.get("messages") or []
-        if msgs:
-            author_id = msgs[0].get("from")
-        if author_id:
-            gw_partner = (
-                self.env["res.partner.gateway.channel"]
-                .sudo()
-                .search(
-                    [
-                        ("gateway_id", "=", gateway.id),
-                        ("gateway_token", "=", str(author_id)),
-                    ],
-                    limit=1,
-                )
-            )
-            if gw_partner:
-                return gw_partner.partner_id
-            partner = self.env["res.partner"].search(
-                [("phone_sanitized", "=", "+" + str(author_id))], limit=1
-            )
-            if partner:
-                self.env["res.partner.gateway.channel"].create(
-                    {
-                        "name": gateway.name,
-                        "partner_id": partner.id,
-                        "gateway_id": gateway.id,
-                        "gateway_token": str(author_id),
-                    }
-                )
-                return partner
-            guest = self.env["mail.guest"].search(
+    def _process_revoked_message(self, gateway, revoked):
+        provider_id = self._provider_message_id(revoked.get("id"))
+        if not provider_id:
+            return
+        processed = (
+            self.env["mail.gateway.waha.message"]
+            .sudo()
+            .search(
                 [
                     ("gateway_id", "=", gateway.id),
-                    ("gateway_token", "=", str(author_id)),
+                    ("provider_id", "=", provider_id),
                 ],
                 limit=1,
             )
-            if guest:
-                return guest
-            author_vals = self._get_author_vals(gateway, author_id, update)
-            if author_vals:
-                return self.env["mail.guest"].sudo().create(author_vals)
+        )
+        mail_message = processed.mail_message_id
+        if not mail_message:
+            return
+        if not mail_message.waha_revoked:
+            body = mail_message.body or ""
+            separator = "" if not body else "<br/>"
+            mail_message.sudo().write(
+                {
+                    "body": f"{body}{separator}{WAHA_REVOKED_BODY}",
+                    "waha_revoked": True,
+                }
+            )
+        notifications = (
+            self.env["mail.notification"]
+            .sudo()
+            .search(
+                [
+                    ("mail_message_id", "=", mail_message.id),
+                    ("gateway_channel_id.gateway_id", "=", gateway.id),
+                ]
+            )
+        )
+        if notifications:
+            notifications = notifications.filtered(
+                lambda n: n.notification_status != "exception"
+            )
+            if notifications:
+                notifications.write(
+                    {
+                        "notification_status": "exception",
+                        "failure_type": "unknown",
+                        "failure_reason": "Message revoked by WAHA",
+                        "gateway_failure_reason": "Message revoked by WAHA",
+                    }
+                )
+                if mail_message:
+                    mail_message._notify_message_notification_update()
+
+    def _get_author(self, gateway, author_token, contacts):
+        if not author_token:
+            return False
+        token = str(author_token)
+        gw_partner = (
+            self.env["res.partner.gateway.channel"]
+            .sudo()
+            .search(
+                [
+                    ("gateway_id", "=", gateway.id),
+                    ("gateway_token", "=", token),
+                ],
+                limit=1,
+            )
+        )
+        if gw_partner:
+            return gw_partner.partner_id
+        partner = self._find_partner_by_phone(token)
+        if partner:
+            self.env["res.partner.gateway.channel"].create(
+                {
+                    "name": gateway.name,
+                    "partner_id": partner.id,
+                    "gateway_id": gateway.id,
+                    "gateway_token": token,
+                }
+            )
+            return partner
+        guest = self.env["mail.guest"].search(
+            [
+                ("gateway_id", "=", gateway.id),
+                ("gateway_token", "=", token),
+            ],
+            limit=1,
+        )
+        if guest:
+            return guest
+        author_vals = self._get_author_vals(gateway, token, contacts)
+        if author_vals:
+            return self.env["mail.guest"].sudo().create(author_vals)
         return False
 
-    def _get_author_vals(self, gateway, author_id, update):
-        for contact in update.get("contacts", []):
+    def _find_partner_by_phone(self, author_id):
+        normalized = str(author_id)
+        if not normalized.startswith("+"):
+            normalized = f"+{normalized}"
+        partner_model = self.env["res.partner"]
+        return partner_model.search([("phone", "=", normalized)], limit=1)
+
+    def _get_author_vals(self, gateway, author_id, contacts):
+        for contact in contacts:
             if contact.get("wa_id") == author_id:
                 return {
                     "name": contact.get("profile", {}).get("name", "Anonymous"),
@@ -330,3 +684,138 @@ class MailGatewayWahaService(models.AbstractModel):
     def _get_proxies(self):
         # Hook for proxies if needed
         return {}
+
+    def _register_processed_message(self, gateway, chat, provider_id, mail_message=None):
+        if not provider_id:
+            return
+        values = {
+            "gateway_id": gateway.id,
+            "channel_id": chat.id,
+            "provider_id": str(provider_id),
+        }
+        if mail_message:
+            values["mail_message_id"] = mail_message.id
+        try:
+            self.env["mail.gateway.waha.message"].sudo().create(values)
+        except Exception:
+            _logger.debug(
+                "WAHA message %s already stored or could not be recorded",
+                provider_id,
+            )
+
+    def _is_duplicate_message(self, chat, provider_id):
+        if not provider_id:
+            return False
+        return bool(
+            self.env["mail.gateway.waha.message"]
+            .sudo()
+            .search(
+                [
+                    ("channel_id", "=", chat.id),
+                    ("provider_id", "=", str(provider_id)),
+                ],
+                limit=1,
+            )
+        )
+
+    def _get_api(self, gateway):
+        if not gateway.waha_api_url:
+            raise ValueError("WAHA API URL is not configured")
+        timeout = gateway.waha_timeout or 10
+        return WahaAPI(gateway.waha_api_url, token=gateway.waha_token, timeout=timeout)
+
+    def _send(
+        self,
+        gateway,
+        notification,
+        auto_commit=False,
+        raise_exception=False,
+        parse_mode=False,
+    ):
+        channel = notification.gateway_channel_id
+        if not channel or not channel.gateway_channel_token:
+            reason = "Missing WAHA channel token"
+            notification.write(
+                {
+                    "notification_status": "exception",
+                    "failure_type": "unknown",
+                    "failure_reason": reason,
+                    "gateway_failure_reason": reason,
+                }
+            )
+            if raise_exception:
+                raise ValueError(reason)
+            return
+
+        message = notification.mail_message_id
+        if not message:
+            reason = "Missing mail.message"
+            notification.write(
+                {
+                    "notification_status": "exception",
+                    "failure_type": "unknown",
+                    "failure_reason": reason,
+                    "gateway_failure_reason": reason,
+                }
+            )
+            if raise_exception:
+                raise ValueError(reason)
+            return
+
+        if message.attachment_ids:
+            reason = "Attachments are not supported yet"
+            notification.write(
+                {
+                    "notification_status": "exception",
+                    "failure_type": "unknown",
+                    "failure_reason": reason,
+                    "gateway_failure_reason": reason,
+                }
+            )
+            if raise_exception:
+                raise NotImplementedError(reason)
+            return
+
+        body = html2plaintext(message.body or "")
+        if not body:
+            reason = "Message body is empty"
+            notification.write(
+                {
+                    "notification_status": "exception",
+                    "failure_type": "unknown",
+                    "failure_reason": reason,
+                    "gateway_failure_reason": reason,
+                }
+            )
+            if raise_exception:
+                raise ValueError(reason)
+            return
+
+        try:
+            api = self._get_api(gateway)
+            message_id = api.send_text(channel.gateway_channel_token, body)
+            notification.write(
+                {
+                    "gateway_message_id": message_id,
+                    "notification_status": "sent",
+                    "failure_type": False,
+                    "failure_reason": False,
+                    "gateway_failure_reason": False,
+                }
+            )
+        except Exception as exc:
+            reason = str(exc)
+            notification.write(
+                {
+                    "notification_status": "exception",
+                    "failure_type": "unknown",
+                    "failure_reason": reason,
+                    "gateway_failure_reason": reason,
+                }
+            )
+            _logger.exception("Failed to send WAHA message %s", notification.id)
+            if raise_exception:
+                raise
+        finally:
+            if auto_commit:
+                self.env.cr.commit()
