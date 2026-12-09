@@ -806,19 +806,21 @@ class MailGatewayWahaService(models.AbstractModel):
         )
 
     def _lock_provider_message(self, gateway, provider_id):
-        key = self._provider_advisory_key(provider_id)
-        if not gateway or key is None:
+        key = self._provider_advisory_key(gateway, provider_id)
+        if not key:
             return
+        gateway_key, provider_key = key
         self.env.cr.execute(
             "SELECT pg_advisory_xact_lock(%s, %s)",
-            (gateway.id, key),
+            (gateway_key, provider_key),
         )
 
-    def _provider_advisory_key(self, provider_id):
-        if not provider_id:
+    def _provider_advisory_key(self, gateway, provider_id):
+        if not gateway or not provider_id:
             return None
         digest = hashlib.sha256(str(provider_id).encode()).digest()
-        return int.from_bytes(digest[:8], "big")
+        provider_key = int.from_bytes(digest[:4], "big")
+        return gateway.id, provider_key
 
     def _get_api(self, gateway):
         if not gateway.waha_api_url:

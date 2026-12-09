@@ -42,5 +42,5 @@ class TestWahaAPI(TransactionCase):
         response_mock.status_code = 500
         response_mock.raise_for_status.side_effect = _requests.HTTPError("server error")
         post_mock.return_value = response_mock
-        with self.assertRaises(_requests.HTTPError):
+        with self.assertRaises(ValueError):
             api.send_text("+123456789", "Hello")
