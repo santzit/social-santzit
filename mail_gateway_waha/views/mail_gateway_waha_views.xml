@@ -7,8 +7,8 @@
         <field name="inherit_id" ref="mail_gateway.view_mail_gateway_form" />
         <field name="arch" type="xml">
             <xpath expr="//notebook" position="inside">
-                <page string="WAHA" attrs="{'invisible':[('gateway_type','!=','waha')]}">
-                    <group>
+                <page string="WAHA">
+                    <group attrs="{'invisible':[('gateway_type','!=','waha')]}">
                         <label
                             string="Configure the WAHA API credentials and webhook details here; QR/session pairing remains on the WAHA side."
                             class="o_form_label_big"
