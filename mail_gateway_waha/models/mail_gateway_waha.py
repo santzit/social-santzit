@@ -661,15 +661,8 @@ class MailGatewayWahaService(models.AbstractModel):
                     "waha_revoked": True,
                 }
             )
-        notifications = (
-            self.env["mail.notification"]
-            .sudo()
-            .search(
-                [
-                    ("mail_message_id", "=", mail_message.id),
-                    ("gateway_channel_id.gateway_id", "=", gateway.id),
-                ]
-            )
+        notifications = mail_message.notification_ids.filtered(
+            lambda n: n.gateway_channel_id.gateway_id == gateway.id
         )
         if notifications:
             notifications = notifications.filtered(
