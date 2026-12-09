@@ -811,7 +811,7 @@ class MailGatewayWahaService(models.AbstractModel):
             return
         gateway_key, provider_key = key
         self.env.cr.execute(
-            "SELECT pg_advisory_xact_lock(%s::bigint, %s::bigint)",
+            "SELECT pg_advisory_xact_lock(%s, %s)",
             (gateway_key, provider_key),
         )
 
@@ -820,6 +820,8 @@ class MailGatewayWahaService(models.AbstractModel):
             return None
         digest = hashlib.sha256(str(provider_id).encode()).digest()
         provider_key = int.from_bytes(digest[:4], "big")
+        if provider_key > 0x7FFFFFFF:
+            provider_key -= 0x100000000
         return gateway.id, provider_key
 
     def _get_api(self, gateway):
