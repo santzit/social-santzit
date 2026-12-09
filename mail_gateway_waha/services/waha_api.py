@@ -107,7 +107,10 @@ class WahaAPI:
         url = f"{self.api_url}/media"
         files = {"file": (filename, content, mimetype or "application/octet-stream")}
         _logger.debug("WahaAPI.upload_media %s %s", url, filename)
-        resp = self._session.post(url, headers={}, files=files, timeout=self.timeout)
+        headers = {}
+        if self.token:
+            headers["X-Api-Key"] = self.token
+        resp = self._session.post(url, headers=headers, files=files, timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict) and data.get("id"):

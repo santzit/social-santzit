@@ -183,7 +183,7 @@ class MailGatewayWahaService(models.AbstractModel):
             expected = hmac.new(
                 secret.encode(), request_data, hashlib.sha256
             ).hexdigest()
-            return f"sha256={expected}" == signature
+            return hmac.compare_digest(f"sha256={expected}", signature)
         waha_hmac = (
             request.httprequest.headers.get("X-Webhook-Hmac")
             or request.httprequest.headers.get("x-webhook-hmac")
@@ -194,11 +194,13 @@ class MailGatewayWahaService(models.AbstractModel):
                 or request.httprequest.headers.get("x-webhook-hmac-algorithm")
                 or "sha512"
             )
-            algo = getattr(hashlib, algorithm.replace("-", "").lower(), hashlib.sha512)
+            normalized = algorithm.replace("-", "").lower()
+            algo = getattr(hashlib, normalized, None)
+            if not algo:
+                return False
             expected = hmac.new(secret.encode(), request_data, algo).hexdigest()
-            return expected == waha_hmac
-        # Allow unsigned WAHA deliveries (common when HMAC is disabled)
-        return True
+            return hmac.compare_digest(expected, waha_hmac)
+        return False
 
     def _get_channel_vals(self, gateway, token, update):
         """Extend default channel values with sender profile name if present."""
@@ -230,7 +232,7 @@ class MailGatewayWahaService(models.AbstractModel):
         """Process incoming WAHA webhook payloads and post messages."""
         if not update:
             return
-        for entry in self._entries_from_update(update):
+        for entry in self._entries_from_update(gateway, update):
             for change in entry.get("changes", []):
                 if change.get("field") != "messages":
                     continue
@@ -254,7 +256,7 @@ class MailGatewayWahaService(models.AbstractModel):
                     if not chat:
                         continue
                     provider_id = message.get("provider_id")
-                    if self._is_duplicate_message(chat, provider_id):
+                    if self._is_duplicate_message(gateway, provider_id):
                         _logger.debug(
                             "Duplicate WAHA message %s ignored", provider_id
                         )
@@ -264,29 +266,56 @@ class MailGatewayWahaService(models.AbstractModel):
                     except Exception:
                         _logger.exception("Error processing incoming message")
                 for status_info in value.get("statuses", []):
-                    chat_id = gateway._get_channel_id(
-                        status_info.get("recipient_id")
+                    self._process_update_status(
+                        gateway,
+                        status_info,
                     )
-                    if not chat_id:
-                        continue
-                    self._process_update_status(chat_id, status_info)
                 for revoked in value.get("revoked", []):
                     self._process_revoked_message(gateway, revoked)
+                for edited in value.get("edited", []):
+                    self._process_edited_message(gateway, edited)
 
-    def _entries_from_update(self, update):
+    def _entries_from_update(self, gateway, update):
         if not update:
             return []
         entry_payload = update.get("entry")
         if isinstance(entry_payload, list):
             return entry_payload
-        normalized = self._normalize_waha_event(update)
+        normalized = self._normalize_waha_event(gateway, update)
         return [normalized] if normalized and normalized.get("changes") else []
 
-    def _normalize_waha_event(self, update):
+    def _normalize_waha_event(self, gateway, update):
         event = (update.get("event") or "").lower()
         payload = update.get("payload") or {}
         if not payload:
             return {}
+        if event.startswith("message.ack") or event == "message.waiting":
+            return {
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {"statuses": [self._normalize_waha_status(payload)]},
+                    }
+                ]
+            }
+        if event.startswith("message.revoked"):
+            return {
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {"revoked": [self._normalize_waha_revoked(payload)]},
+                    }
+                ]
+            }
+        if event.startswith("message.edited"):
+            return {
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {"edited": [self._normalize_waha_edited(payload)]},
+                    }
+                ]
+            }
         if event.startswith("message") and not event.startswith("message.status"):
             return {
                 "changes": [
@@ -294,17 +323,8 @@ class MailGatewayWahaService(models.AbstractModel):
                         "field": "messages",
                         "value": {
                             "contacts": self._waha_contacts(payload),
-                            "messages": [self._normalize_waha_message(payload)],
+                            "messages": [self._normalize_waha_message(gateway, payload)],
                         },
-                    }
-                ]
-            }
-        if event.startswith("message.ack") or event == "message.waiting":
-            return {
-                "changes": [
-                    {
-                        "field": "messages",
-                        "value": {"statuses": [self._normalize_waha_status(payload)]},
                     }
                 ]
             }
@@ -339,6 +359,18 @@ class MailGatewayWahaService(models.AbstractModel):
             "reply_id": self._extract_reply_id(payload),
         }
         return message
+
+    def _normalize_waha_revoked(self, payload):
+        return {
+            "id": self._provider_message_id(payload.get("id")),
+            "recipient_id": payload.get("from"),
+        }
+
+    def _normalize_waha_edited(self, payload):
+        return {
+            "id": self._provider_message_id(payload.get("id")),
+            "body": self._normalize_text_body(payload),
+        }
 
     def _normalize_waha_status(self, payload):
         ack_name = (payload.get("ackName") or payload.get("status") or "").lower()
@@ -435,8 +467,12 @@ class MailGatewayWahaService(models.AbstractModel):
         if len(body) > 0 or attachments:
             author = self._get_author(
                 chat.gateway_id,
-                message.get("author_token"),
-                contacts,
+                {
+                    "messages": [
+                        {"from": message.get("author_token")}
+                    ],
+                    "contacts": contacts,
+                },
             )
             if getattr(author, "_name", "") == "mail.guest":
                 chat = chat.with_user(self.env.ref("base.public_user").id).with_context(
@@ -515,15 +551,19 @@ class MailGatewayWahaService(models.AbstractModel):
         attachments.append((name, content, attachment_info))
         return True
 
-    def _process_update_status(self, chat_id, status_info):
+    def _process_update_status(self, gateway, status_info):
+        provider_id = self._provider_message_id(status_info.get("id"))
+        if not provider_id:
+            return
         notification = (
             self.env["mail.notification"]
             .sudo()
             .search(
                 [
-                    ("gateway_message_id", "=", status_info.get("id")),
-                    ("gateway_channel_id", "=", chat_id),
-                ]
+                    ("gateway_message_id", "=", provider_id),
+                    ("gateway_channel_id.gateway_id", "=", gateway.id),
+                ],
+                limit=1,
             )
         )
         if not notification:
@@ -623,7 +663,42 @@ class MailGatewayWahaService(models.AbstractModel):
                 if mail_message:
                     mail_message._notify_message_notification_update()
 
-    def _get_author(self, gateway, author_token, contacts):
+    def _process_edited_message(self, gateway, edited):
+        provider_id = self._provider_message_id(edited.get("id"))
+        if not provider_id:
+            return
+        processed = (
+            self.env["mail.gateway.waha.message"]
+            .sudo()
+            .search(
+                [
+                    ("gateway_id", "=", gateway.id),
+                    ("provider_id", "=", provider_id),
+                ],
+                limit=1,
+            )
+        )
+        mail_message = processed.mail_message_id
+        if not mail_message:
+            return
+        new_body = edited.get("body")
+        if not new_body:
+            return
+        html_body = self._whatsapp_to_html(new_body)
+        if html_body and str(html_body) != mail_message.body:
+            mail_message.sudo().write({"body": str(html_body)})
+
+    def _get_author(self, gateway, update):
+        if not update:
+            return False
+        author_token = None
+        messages = update.get("messages") or []
+        if messages:
+            author_token = messages[0].get("from")
+        contacts = update.get("contacts", [])
+        return self._get_author_from_identity(gateway, author_token, contacts)
+
+    def _get_author_from_identity(self, gateway, author_token, contacts):
         if not author_token:
             return False
         token = str(author_token)
@@ -703,7 +778,7 @@ class MailGatewayWahaService(models.AbstractModel):
                 provider_id,
             )
 
-    def _is_duplicate_message(self, chat, provider_id):
+    def _is_duplicate_message(self, gateway, provider_id):
         if not provider_id:
             return False
         return bool(
@@ -711,7 +786,7 @@ class MailGatewayWahaService(models.AbstractModel):
             .sudo()
             .search(
                 [
-                    ("channel_id", "=", chat.id),
+                    ("gateway_id", "=", gateway.id),
                     ("provider_id", "=", str(provider_id)),
                 ],
                 limit=1,

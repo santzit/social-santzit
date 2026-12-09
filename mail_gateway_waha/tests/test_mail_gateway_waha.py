@@ -262,9 +262,9 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         headers = {"x-hub-signature-256": f"sha256={digest}"}
         self.assertTrue(self._run_verify_update(headers, data))
 
-    def test_verify_update_accepts_unsigned_requests(self):
+    def test_verify_update_rejects_unsigned_requests(self):
         data = json.dumps(self.payload_text).encode()
-        self.assertTrue(self._run_verify_update({}, data))
+        self.assertFalse(self._run_verify_update({}, data))
 
     def test_verify_update_rejects_invalid_waha_signature(self):
         data = json.dumps(self.payload_text).encode()
