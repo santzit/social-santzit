@@ -113,11 +113,7 @@ class MailGatewayWahaService(models.AbstractModel):
             if bot_data.get("id")
             else None
         )
-        secret = None
-        if gateway:
-            secret = getattr(gateway, "waha_security_key", None) or getattr(
-                gateway, "security_key", None
-            )
+        secret = self._get_webhook_secret(gateway) if gateway else None
         # Verify token if provided
         if secret and kwargs.get("hub.verify_token") != secret:
             return None
@@ -155,14 +151,15 @@ class MailGatewayWahaService(models.AbstractModel):
         self._get_api(gateway).update_session(session_name, webhook_payload)
 
     def _build_waha_webhook(self, gateway):
+        secret = self._get_webhook_secret(gateway)
         webhook = {
             "url": gateway._get_webhook_url(),
             "events": WAHA_WEBHOOK_EVENTS,
             "customHeaders": self._waha_webhook_headers(gateway),
             "retries": WAHA_WEBHOOK_RETRIES,
         }
-        if gateway.waha_security_key:
-            webhook["hmac"] = {"key": gateway.waha_security_key}
+        if secret:
+            webhook["hmac"] = {"key": secret}
         return webhook
 
     def _waha_webhook_headers(self, gateway):
@@ -172,9 +169,14 @@ class MailGatewayWahaService(models.AbstractModel):
             headers.append({"name": "X-Odoo-Database", "value": dbname})
         return headers
 
+    def _get_webhook_secret(self, gateway):
+        return gateway.waha_security_key or gateway.webhook_secret
+
     def _verify_update(self, bot_data, kwargs):
         """Verify webhook signature if a secret is configured on the gateway."""
-        secret = bot_data.get("webhook_secret")
+        gateway = self.env["mail.gateway"].browse(bot_data.get("id")) if bot_data.get("id") else False
+        webhook_secret = self._get_webhook_secret(gateway) if gateway else None
+        secret = webhook_secret or bot_data.get("webhook_secret")
         if not secret:
             return False
         request_data = request.httprequest.data or b""
@@ -246,16 +248,17 @@ class MailGatewayWahaService(models.AbstractModel):
                     try:
                         chat = self._get_channel(
                             gateway,
-                            conversation_token,
-                            value,
-                            force_create=True,
-                        )
+                    conversation_token,
+                    value,
+                    force_create=True,
+                )
                     except Exception:
                         _logger.exception("Error finding/creating channel")
                         continue
                     if not chat:
                         continue
                     provider_id = message.get("provider_id")
+                    self._lock_provider_message(gateway, provider_id)
                     if self._is_duplicate_message(gateway, provider_id):
                         _logger.debug(
                             "Duplicate WAHA message %s ignored", provider_id
@@ -568,8 +571,12 @@ class MailGatewayWahaService(models.AbstractModel):
         )
         if not notification:
             return
-        normalized_status = status_info.get("status") or "sent"
-        ack_name = status_info.get("ack") or normalized_status
+        status_token = (
+            (status_info.get("ack") or "")
+            or (status_info.get("status") or "")
+        ).lower()
+        normalized_status = WAHA_ACK_STATUS_MAPPING.get(status_token, "sent")
+        ack_name = status_token or normalized_status
         existing_priority = self._notification_status_priority(
             notification.notification_status
         )
@@ -792,6 +799,21 @@ class MailGatewayWahaService(models.AbstractModel):
                 limit=1,
             )
         )
+
+    def _lock_provider_message(self, gateway, provider_id):
+        key = self._provider_advisory_key(provider_id)
+        if not gateway or key is None:
+            return
+        self.env.cr.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            (gateway.id, key),
+        )
+
+    def _provider_advisory_key(self, provider_id):
+        if not provider_id:
+            return None
+        digest = hashlib.sha256(str(provider_id).encode()).digest()
+        return int.from_bytes(digest[:8], "big")
 
     def _get_api(self, gateway):
         if not gateway.waha_api_url:

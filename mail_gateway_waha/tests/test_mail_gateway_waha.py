@@ -370,6 +370,27 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         self.assertEqual(notification.notification_status, "exception")
         self.assertIn("Rejected", notification.failure_reason)
 
+    def test_status_delivered_marks_notification_sent(self):
+        channel = self._receive_message(self.payload_text)
+        notification = channel.message_ids[-1].notification_ids.filtered(
+            lambda n: n.gateway_channel_id == channel
+        )[:1]
+        notification.write(
+            {
+                "gateway_message_id": "wa-status-01",
+                "gateway_type": "waha",
+            }
+        )
+        payload = self._build_status_payload(
+            channel.gateway_channel_token,
+            "wa-status-01",
+            "delivered",
+        )
+        self.service._receive_update(self.gateway, payload)
+        notification.invalidate_recordset()
+        self.assertEqual(notification.notification_status, "sent")
+        self.assertEqual(notification.waha_ack_status, "delivered")
+
     def test_ack_server_recorded_as_pending_status(self):
         channel = self._receive_message(self.payload_text)
         notification = channel.message_ids[-1].notification_ids.filtered(
