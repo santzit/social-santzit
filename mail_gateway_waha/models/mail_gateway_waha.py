@@ -556,6 +556,8 @@ class MailGatewayWahaService(models.AbstractModel):
         attachment_info = {}
         if mime_type and mime_type.startswith("audio/"):
             attachment_info["voice"] = True
+        if mime_type:
+            attachment_info["mimetype"] = mime_type
         attachments.append((name, content, attachment_info))
         return True
 
@@ -586,7 +588,13 @@ class MailGatewayWahaService(models.AbstractModel):
             notification.notification_status
         )
         new_priority = self._notification_status_priority(normalized_status)
-        if new_priority < existing_priority:
+        allow_pending = (
+            normalized_status == "pending"
+            and ack_name in {"server", "waiting"}
+            and notification.notification_status
+            not in {"exception", "bounce", "canceled"}
+        )
+        if not allow_pending and new_priority < existing_priority:
             return
         update_values = {
             "waha_ack_status": ack_name,
@@ -811,7 +819,7 @@ class MailGatewayWahaService(models.AbstractModel):
             return
         gateway_key, provider_key = key
         self.env.cr.execute(
-            "SELECT pg_advisory_xact_lock(%s, %s)",
+            "SELECT pg_advisory_xact_lock(%s::int, %s::int)",
             (gateway_key, provider_key),
         )
 
