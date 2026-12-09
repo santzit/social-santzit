@@ -662,7 +662,8 @@ class MailGatewayWahaService(models.AbstractModel):
                 }
             )
         notifications = mail_message.notification_ids.filtered(
-            lambda n: n.gateway_channel_id.gateway_id == gateway.id
+            lambda n: n.gateway_channel_id
+            and n.gateway_channel_id.gateway_id.id == gateway.id
         )
         if notifications:
             notifications = notifications.filtered(
