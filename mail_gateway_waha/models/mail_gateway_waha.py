@@ -172,28 +172,29 @@ class MailGatewayWahaService(models.AbstractModel):
     def _get_webhook_secret(self, gateway):
         return gateway.waha_security_key or gateway.webhook_secret
 
-    def _verify_update(self, bot_data, kwargs):
+    def _verify_update(self, bot_data, kwargs, http_request=None):
         """Verify webhook signature if a secret is configured on the gateway."""
         gateway = self.env["mail.gateway"].browse(bot_data.get("id")) if bot_data.get("id") else False
         webhook_secret = self._get_webhook_secret(gateway) if gateway else None
         secret = webhook_secret or bot_data.get("webhook_secret")
         if not secret:
             return False
-        request_data = request.httprequest.data or b""
-        signature = request.httprequest.headers.get("x-hub-signature-256")
+        http_req = http_request or request.httprequest
+        request_data = http_req.data or b""
+        signature = http_req.headers.get("x-hub-signature-256")
         if signature:
             expected = hmac.new(
                 secret.encode(), request_data, hashlib.sha256
             ).hexdigest()
             return hmac.compare_digest(f"sha256={expected}", signature)
         waha_hmac = (
-            request.httprequest.headers.get("X-Webhook-Hmac")
-            or request.httprequest.headers.get("x-webhook-hmac")
+            http_req.headers.get("X-Webhook-Hmac")
+            or http_req.headers.get("x-webhook-hmac")
         )
         if waha_hmac:
             algorithm = (
-                request.httprequest.headers.get("X-Webhook-Hmac-Algorithm")
-                or request.httprequest.headers.get("x-webhook-hmac-algorithm")
+                http_req.headers.get("X-Webhook-Hmac-Algorithm")
+                or http_req.headers.get("x-webhook-hmac-algorithm")
                 or "sha512"
             )
             normalized = algorithm.replace("-", "").lower()
@@ -326,7 +327,7 @@ class MailGatewayWahaService(models.AbstractModel):
                         "field": "messages",
                         "value": {
                             "contacts": self._waha_contacts(payload),
-                            "messages": [self._normalize_waha_message(gateway, payload)],
+                            "messages": [payload],
                         },
                     }
                 ]
@@ -548,6 +549,9 @@ class MailGatewayWahaService(models.AbstractModel):
         if not content:
             return False
         ext = mimetypes.guess_extension(mime_type or "") or ""
+        if not ext and mime_type:
+            subtype = mime_type.split("/", 1)[-1]
+            ext = f".{subtype}" if subtype else ""
         filename = media.get("filename")
         if filename:
             name = filename

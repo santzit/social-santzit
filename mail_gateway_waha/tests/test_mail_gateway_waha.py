@@ -244,14 +244,7 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         mock_request = MagicMock()
         mock_request.headers = headers
         mock_request.data = data
-        mock_request_module = MagicMock()
-        mock_request_module.httprequest = mock_request
-        with patch(
-            "odoo.addons.mail_gateway_waha.models.mail_gateway_waha.request",
-            new=mock_request_module,
-            create=True,
-        ):
-            return self.service._verify_update(bot_data, {})
+        return self.service._verify_update(bot_data, {}, http_request=mock_request)
 
     def test_receive_text_message_creates_channel(self):
         channel = self._receive_message(self.payload_text)
