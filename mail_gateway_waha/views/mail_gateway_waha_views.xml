@@ -12,6 +12,7 @@
                         <label
                             string="Configure the WAHA API credentials and webhook details here; QR/session pairing remains on the WAHA side."
                             class="o_form_label_big"
+                            for="waha_api_url"
                         />
                         <field name="waha_api_url" />
                         <field name="waha_token" password="True" />

@@ -133,6 +133,37 @@ class TestMailGatewayWaha(MailGatewayTestCase):
             [("gateway_id", "=", self.gateway.id)]
         ).unlink()
 
+    def _webhook_path(self):
+        return f"/gateway/{self.gateway.gateway_type}/{self.gateway.webhook_key}/update"
+
+    def _sign_payload(self, payload, algorithm="sha512"):
+        secret = self.gateway.waha_security_key
+        if not secret:
+            return {}
+        body = json.dumps(payload).encode()
+        if algorithm == "sha256":
+            digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+            return {"x-hub-signature-256": f"sha256={digest}"}
+        digest = hmac.new(secret.encode(), body, hashlib.sha512).hexdigest()
+        return {
+            "X-Webhook-Hmac": digest,
+            "X-Webhook-Hmac-Algorithm": "sha512",
+        }
+
+    def _post_webhook(self, payload, headers=None):
+        self._configure_webhook()
+        http_headers = {
+            "Content-Type": "application/json",
+        }
+        http_headers.update(self._sign_payload(payload))
+        if headers:
+            http_headers.update(headers)
+        return self.url_open(
+            self._webhook_path(),
+            post=json.dumps(payload),
+            headers=http_headers,
+        )
+
     def _configure_webhook(self):
         self.gateway.set_webhook()
         self.gateway.write({"waha_integrated_webhook_state": "integrated"})
@@ -369,6 +400,105 @@ class TestMailGatewayWaha(MailGatewayTestCase):
         notification.invalidate_recordset()
         self.assertEqual(notification.notification_status, "exception")
         self.assertIn("Rejected", notification.failure_reason)
+
+    def test_generic_webhook_accepts_valid_signature(self):
+        payload = {
+            "event": "message.any",
+            "payload": {
+                "from": "34700000012",
+                "id": "wamid.http.01",
+                "timestamp": "1238",
+                "text": {"body": "Hello HTTP WAHA"},
+                "type": "text",
+                "profile": {"name": "HTTP"},
+            },
+        }
+        response = self._post_webhook(payload)
+        self.assertEqual(response.status_code, 200)
+        channel = self.env["discuss.channel"].search(
+            [("gateway_id", "=", self.gateway.id)],
+            limit=1,
+        )
+        self.assertTrue(channel)
+        self.assertTrue(channel.message_ids)
+
+    def test_generic_webhook_rejects_bad_signature(self):
+        payload = {
+            "event": "message.any",
+            "payload": {
+                "from": "34700000013",
+                "id": "wamid.http.02",
+                "timestamp": "1239",
+                "text": {"body": "Bad signature"},
+                "type": "text",
+            },
+        }
+        headers = {"X-Webhook-Hmac": "bad-signature", "X-Webhook-Hmac-Algorithm": "sha512"}
+        response = self._post_webhook(payload, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        channel = self.env["discuss.channel"].search(
+            [("gateway_id", "=", self.gateway.id)],
+            limit=1,
+        )
+        self.assertFalse(channel)
+
+    def test_http_webhook_handles_revoked_event(self):
+        payload = {
+            "event": "message.any",
+            "payload": {
+                "from": "34700000014",
+                "id": "wamid.http.03",
+                "timestamp": "1240",
+                "text": {"body": "To be revoked"},
+                "type": "text",
+            },
+        }
+        self._post_webhook(payload)
+        channel = self.env["discuss.channel"].search(
+            [("gateway_id", "=", self.gateway.id)],
+            limit=1,
+        )
+        message = channel.message_ids[-1]
+        revoked_payload = {
+            "event": "message.revoked",
+            "payload": {
+                "from": "34700000014",
+                "id": "wamid.http.03",
+            },
+        }
+        self._post_webhook(revoked_payload)
+        message.invalidate_recordset()
+        self.assertTrue(message.waha_revoked)
+        self.assertEqual(message.notification_ids.filtered(lambda n: n.gateway_channel_id == channel)[:1].notification_status, "exception")
+
+    def test_http_webhook_handles_edited_event(self):
+        payload = {
+            "event": "message.any",
+            "payload": {
+                "from": "34700000015",
+                "id": "wamid.http.04",
+                "timestamp": "1241",
+                "text": {"body": "Original"},
+                "type": "text",
+            },
+        }
+        self._post_webhook(payload)
+        channel = self.env["discuss.channel"].search(
+            [("gateway_id", "=", self.gateway.id)],
+            limit=1,
+        )
+        message = channel.message_ids[-1]
+        edited_payload = {
+            "event": "message.edited",
+            "payload": {
+                "from": "34700000015",
+                "id": "wamid.http.04",
+                "text": {"body": "Edited"},
+            },
+        }
+        self._post_webhook(edited_payload)
+        message.invalidate_recordset()
+        self.assertIn("Edited", message.body)
 
     def test_status_delivered_marks_notification_sent(self):
         channel = self._receive_message(self.payload_text)
